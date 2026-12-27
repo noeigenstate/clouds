@@ -12,21 +12,23 @@ and the translation appears on the cloud in candy letters. Free out of the box;
 plug in Claude, any OpenAI-compatible API, or a local model (Ollama / LM Studio)
 when you want.
 
-Built with Rust + [Slint](https://slint.dev). Windows 10/11.
+Built with Rust + [Slint](https://slint.dev). Windows 10/11 & Linux (X11).
 
 ## Download
 
-Get `xiaobaiyun.exe` from [Releases](../../releases) and run it; no install
+Get `xiaobaiyun.exe` (Windows) or `xiaobaiyun-linux-x86_64` / `.tar.gz` / `.deb` (Linux) from [Releases](../../releases) and run it; no install
 needed. To start it with Windows, put a shortcut to it in `shell:startup`.
 
 ## Build
 
 ```
 cargo build --release
-target\release\xiaobaiyun.exe
 ```
 
-The `.exe` is self-contained: copy it anywhere (also onto a remote machine) and
+- Windows: `target\release\xiaobaiyun.exe`
+- Linux: `target/release/xiaobaiyun` (requires `libfontconfig1-dev` / `fontconfig-devel` at build time; on X11, text selection reads the native PRIMARY selection first—working in terminals too—and falls back to Ctrl+C via XTest, plus optional `tesseract` for remote-desktop OCR; config lives in `~/.config/xiaobaiyun/`)
+
+The binary is self-contained: copy it anywhere (also onto a remote machine) and
 run it.
 
 Start-up options, handy for trying things out: `--translate "some text"`

@@ -9,7 +9,6 @@
 //! version is never installed automatically again.
 
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,14 +17,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slint::ComponentHandle;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::settings::data_file;
 use crate::{log, translate, window, Hud};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/noeigenstate/clouds/releases/latest";
+#[cfg(target_os = "windows")]
 const ASSET: &str = "xiaobaiyun.exe";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ASSET: &str = "xiaobaiyun-linux-aarch64";
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const ASSET: &str = "xiaobaiyun-linux-x86_64";
+#[cfg(target_os = "windows")]
+const UPDATE_BIN: &str = "xiaobaiyun-update.exe";
+#[cfg(not(target_os = "windows"))]
+const UPDATE_BIN: &str = "xiaobaiyun-update";
 /// The new version creates this file once it runs.
 const STARTED: &str = "update-started";
 /// Version and notes of the release being installed, for the new version to show.
@@ -75,13 +82,18 @@ pub fn check() -> Result<Option<Release>, String> {
 
 /// Downloads a release next to the running exe and makes sure it starts.
 pub fn download(release: Release) -> Result<Update, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("xiaobaiyun-update.exe");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(UPDATE_BIN);
     let mut response =
         agent().get(&release.url).header("User-Agent", "xiaobaiyun").call().map_err(|e| format!("下载失败 {e}"))?;
     translate::check_status(&mut response, "下载")?;
     let written = fs::File::create(&exe)
         .and_then(|mut file| std::io::copy(&mut response.body_mut().as_reader(), &mut file))
         .map_err(|e| format!("下载失败 {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
+    }
     if written != release.size || !self_test(&exe) {
         let _ = fs::remove_file(&exe);
         return Err(format!("v{} 下载的程序无法运行", release.version));
@@ -204,7 +216,7 @@ pub fn install(hud: &Hud, update: Update) {
             if ok {
                 let _ = slint::quit_event_loop();
             } else {
-                let hwnd = window::hwnd(hud.window());
+                let hwnd = window::handle(hud.window());
                 if let Some(hwnd) = hwnd {
                     window::cloak(hwnd, true);
                     window::make_floating(hwnd);
@@ -267,11 +279,17 @@ fn wait_until_started(mut child: Child, started: &Path) -> bool {
 /// so no descendant keeps the replacement exe open or later installs hooks.
 fn stop_child(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(Some(_))) {
-        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-        let _ = Command::new(PathBuf::from(windir).join("System32/taskkill.exe"))
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .output();
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+            let _ = Command::new(PathBuf::from(windir).join("System32/taskkill.exe"))
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output();
+        }
         let _ = child.kill();
     }
     let _ = child.wait();
@@ -372,7 +390,10 @@ mod tests {
     #[test]
     fn a_new_version_that_exits_is_not_accepted() {
         let marker = std::env::temp_dir().join(format!("xiaobaiyun-never-{}", std::process::id()));
+        #[cfg(target_os = "windows")]
         let child = Command::new("cmd").args(["/c", "exit 1"]).spawn().unwrap();
+        #[cfg(not(target_os = "windows"))]
+        let child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
         assert!(!wait_until_started(child, &marker));
     }
 }

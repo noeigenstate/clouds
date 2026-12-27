@@ -11,8 +11,6 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use windows::core::w;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 use crate::settings::{ApiKind, Engine, Settings};
 
@@ -432,7 +430,7 @@ fn llm_agent(local: bool) -> &'static ureq::Agent {
 pub fn build_agent(timeout: Duration, via_proxy: bool) -> ureq::Agent {
     let proxy = via_proxy
         .then(|| {
-            ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+            ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
                 .iter()
                 .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
                 .or_else(system_proxy)
@@ -450,7 +448,11 @@ pub fn build_agent(timeout: Duration, via_proxy: bool) -> ureq::Agent {
 
 /// Reads "Internet Settings" ProxyEnable/ProxyServer, e.g. "127.0.0.1:8080" or
 /// "http=host:port;https=host:port".
+#[cfg(target_os = "windows")]
 fn system_proxy() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+
     let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
     unsafe {
         let mut enabled = 0u32;
@@ -498,6 +500,33 @@ fn system_proxy() -> Option<String> {
             Some(format!("http://{server}"))
         }
     }
+}
+
+/// Reads GNOME's manual proxy setting when no proxy environment variable is set.
+#[cfg(not(target_os = "windows"))]
+fn system_proxy() -> Option<String> {
+    let gsettings = |schema: &str, key: &str| -> Option<String> {
+        let out = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
+    };
+    if gsettings("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
+        return None;
+    }
+    for (schema, scheme) in [
+        ("org.gnome.system.proxy.https", "http"),
+        ("org.gnome.system.proxy.http", "http"),
+        ("org.gnome.system.proxy.socks", "socks5"),
+    ] {
+        let host = gsettings(schema, "host").unwrap_or_default();
+        let port: u16 = gsettings(schema, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
+        if !host.is_empty() && port > 0 {
+            return Some(format!("{scheme}://{host}:{port}"));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

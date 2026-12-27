@@ -1,5 +1,6 @@
-//! Reads selected text off the screen with the OCR engine built into Windows.
-//! Used for remote screens whose clipboard does not reach this machine.
+//! Reads selected text off the screen with OCR (Windows built-in OCR on
+//! Windows, optional Tesseract CLI on Linux). Used for remote screens whose
+//! clipboard does not reach this machine.
 //!
 //! The area around the drag is captured and read. Of the words found, only the
 //! ones inside the gesture that the remote app painted with its selection
@@ -9,26 +10,10 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Foundation::Rect;
-use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
-use windows::Media::Ocr::OcrEngine;
-use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
-};
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
-};
-
 use crate::log;
 use crate::selection::Gesture;
 use crate::translate::is_cjk;
+use crate::window::{Area, Point, WindowHandle};
 
 /// A word counts as selected when this share of its box is highlight colour
 /// (the rest is the letters drawn on top of it).
@@ -63,17 +48,19 @@ pub struct Baseline {
 
 impl Baseline {
     /// Runs on the selection worker, never on the low-level hook thread.
-    pub fn capture(window: HWND, point: POINT, pressed: Instant) -> Option<Self> {
+    pub fn capture(window: WindowHandle, point: Point, pressed: Instant) -> Option<Self> {
         if pressed.elapsed() > BASELINE_DELAY {
             return None;
         }
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(window, &mut rect).ok()? };
-        let scale = unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0;
+        let (rect, scale) = platform::window_rect_and_scale(window)?;
         let rect = baseline_area(rect, point, scale);
         let shot = Shot::grab(rect.left, rect.top, rect.right, rect.bottom, false)?;
         let ready = Instant::now();
-        (ready.duration_since(pressed) <= BASELINE_DELAY).then_some(Self { shot, window: window.0 as isize, ready })
+        (ready.duration_since(pressed) <= BASELINE_DELAY).then_some(Self {
+            shot,
+            window: platform::window_id(window),
+            ready,
+        })
     }
 
     pub fn ready_by(&self, released: Instant) -> bool {
@@ -86,9 +73,9 @@ impl Baseline {
     }
 }
 
-fn baseline_area(viewer: RECT, at: POINT, scale: f32) -> RECT {
+fn baseline_area(viewer: Area, at: Point, scale: f32) -> Area {
     let (spread, height) = ((CAPTURE_SPREAD * scale) as i32, (CLICK_HEIGHT * scale) as i32);
-    RECT {
+    Area {
         left: viewer.left.max(at.x - spread),
         top: viewer.top.max(at.y - height),
         right: viewer.right.min(at.x + spread),
@@ -130,15 +117,12 @@ fn gap(v: f32, lo: f32, hi: f32) -> f32 {
 
 /// Reads the text a drag or double-click selected on the foreground window.
 pub fn read_selection(gesture: Gesture, baseline: Option<&Baseline>) -> Option<String> {
-    let window = unsafe { GetForegroundWindow() };
-    let scale = unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0;
+    let window = platform::foreground_window()?;
     // Stay inside the remote viewer's window so nothing behind it is read.
-    let mut viewer = RECT::default();
-    unsafe {
-        GetWindowRect(window, &mut viewer).ok()?;
-    }
-    let baseline = baseline.filter(|b| b.window == window.0 as isize).map(|b| &b.shot);
-    let RECT { left, top, right, bottom } = selection_area(gesture, scale, baseline);
+    let (viewer, scale) = platform::window_rect_and_scale(window)?;
+    let win_id = platform::window_id(window);
+    let baseline = baseline.filter(|b| b.window == win_id).map(|b| &b.shot);
+    let Area { left, top, right, bottom } = selection_area(gesture, scale, baseline);
     let mut next = Instant::now();
     let deadline = next + HIGHLIGHT_WAIT;
     let shots = std::iter::from_fn(|| {
@@ -148,7 +132,7 @@ pub fn read_selection(gesture: Gesture, baseline: Option<&Baseline>) -> Option<S
         thread::sleep(next.saturating_duration_since(Instant::now()));
         next += HIGHLIGHT_POLL;
         // Stop if the user has switched out of the viewer during the wait.
-        if unsafe { GetForegroundWindow() } != window {
+        if platform::foreground_window().map(platform::window_id) != Some(win_id) {
             return None;
         }
         Some(Shot::grab(
@@ -163,10 +147,7 @@ pub fn read_selection(gesture: Gesture, baseline: Option<&Baseline>) -> Option<S
         log!("OCR: no selection highlight, nothing selected");
         return None;
     };
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
-    let lines = recognize(&shot)?;
+    let lines = platform::recognize(&shot)?;
 
     let text = pick_selection(&shot, &lines, gesture, scale, baseline);
     if text.is_some() {
@@ -178,20 +159,20 @@ pub fn read_selection(gesture: Gesture, baseline: Option<&Baseline>) -> Option<S
 }
 
 /// Generous area around the gesture; the words are filtered afterwards.
-fn selection_area(gesture: Gesture, scale: f32, baseline: Option<&Shot>) -> RECT {
+fn selection_area(gesture: Gesture, scale: f32, baseline: Option<&Shot>) -> Area {
     let px = |v: f32| (v * scale) as i32;
     let mut area = match gesture {
         Gesture::Drag { from, to } => {
             let multi_line = (from.y - to.y).abs() > px(14.0);
             let spread = if multi_line { px(CAPTURE_SPREAD) } else { px(LETTER_WIDTH) };
-            RECT {
+            Area {
                 left: from.x.min(to.x) - spread,
                 top: from.y.min(to.y) - px(24.0),
                 right: from.x.max(to.x) + spread,
                 bottom: from.y.max(to.y) + px(24.0),
             }
         }
-        Gesture::DoubleClick { at } => RECT {
+        Gesture::DoubleClick { at } => Area {
             left: at.x - px(260.0),
             top: at.y - px(CLICK_HEIGHT),
             right: at.x + px(260.0),
@@ -300,20 +281,13 @@ struct Shot {
 impl Shot {
     /// Captures a screen rectangle, clipped to the screens.
     fn grab(left: i32, top: i32, right: i32, bottom: i32, layered: bool) -> Option<Shot> {
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
+        let Area { left: vx, top: vy, right: vr, bottom: vb } = platform::virtual_screen();
         let (left, top) = (left.max(vx), top.max(vy));
-        let (width, height) = (right.min(vx + vw) - left, bottom.min(vy + vh) - top);
+        let (width, height) = (right.min(vr) - left, bottom.min(vb) - top);
         if width < 8 || height < 8 {
             return None;
         }
-        Some(Shot { left, top, width, height, pixels: grab_screen(left, top, width, height, layered)? })
+        Some(Shot { left, top, width, height, pixels: platform::grab_screen(left, top, width, height, layered)? })
     }
 
     /// The colour at a screen point, if it was captured.
@@ -391,7 +365,7 @@ impl Shot {
 
     /// Find the nearest painted content inward from an end, skipping an empty
     /// margin. Its edge must have highlight within one letter, before OCR runs.
-    fn covers_pixel_end(&self, at: POINT, direction: i32, color: [u8; 3], scale: f32, background: [u8; 3]) -> bool {
+    fn covers_pixel_end(&self, at: Point, direction: i32, color: [u8; 3], scale: f32, background: [u8; 3]) -> bool {
         let letter = (LETTER_WIDTH * scale).ceil() as i32;
         let step = scale.ceil() as usize;
         let top = (at.y - letter).max(self.top);
@@ -414,7 +388,7 @@ impl Shot {
     /// Look inward by a letter, or at the near edge of the nearest OCR word.
     /// This permits a margin start or an overshoot without accepting a panel
     /// that only crosses the middle of the gesture.
-    fn covers_end(&self, line: &[Word], at: POINT, direction: f32, color: [u8; 3], scale: f32) -> bool {
+    fn covers_end(&self, line: &[Word], at: Point, direction: f32, color: [u8; 3], scale: f32) -> bool {
         let distance = |w: &Word| gap(at.x as f32, w.left, w.right);
         let Some(word) = line.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))) else { return false };
         let letter = LETTER_WIDTH * scale;
@@ -527,7 +501,7 @@ fn common_colors(samples: impl Iterator<Item = [u8; 3]>) -> Vec<(u32, [u8; 3])> 
 fn clicked_run<'a>(
     shot: &Shot,
     lines: &'a [Vec<Word>],
-    at: POINT,
+    at: Point,
     color: [u8; 3],
     scale: f32,
 ) -> Option<Vec<&'a Word>> {
@@ -603,7 +577,7 @@ fn clicked_run<'a>(
 }
 
 /// Words in reading order between the two drag points.
-fn pick_range(lines: &[Vec<Word>], from: POINT, to: POINT, scale: f32) -> Vec<&Word> {
+fn pick_range(lines: &[Vec<Word>], from: Point, to: Point, scale: f32) -> Vec<&Word> {
     let (a, b) = if (from.y, from.x) <= (to.y, to.x) { (from, to) } else { (to, from) };
     let (Some(first), Some(last)) = (line_at(lines, a.y as f32, scale), line_at(lines, b.y as f32, scale)) else {
         return Vec::new();
@@ -659,122 +633,327 @@ fn join<'a>(words: impl Iterator<Item = &'a Word>) -> String {
     out
 }
 
-/// OCRs a captured area and returns its words line by line, in screen pixels.
-fn recognize(shot: &Shot) -> Option<Vec<Vec<Word>>> {
-    let (left, top, w, h) = (shot.left, shot.top, shot.width, shot.height);
-    // Windows OCR misses small text; doubling the image helps a lot.
-    let max = OcrEngine::MaxImageDimension().ok()? as i32;
-    let up = if w * 2 <= max && h * 2 <= max { 2 } else { 1 };
-    let (iw, ih) = (w * up, h * up);
-    let pixels = if up == 1 { shot.pixels.clone() } else { upscale(&shot.pixels, w as usize, h as usize, up as usize) };
-
-    let buffer = CryptographicBuffer::CreateFromByteArray(&pixels).ok()?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Bgra8,
-        iw,
-        ih,
-        BitmapAlphaMode::Premultiplied,
-    )
-    .ok()?;
-
-    let lines = match (run_engine("zh", &bitmap), run_engine("en", &bitmap)) {
-        (Some(zh), Some(en)) => prefer_english_lines(zh, &en),
-        (zh, en) => zh.or(en)?,
+#[cfg(target_os = "windows")]
+mod platform {
+    use windows::Foundation::Rect;
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
     };
-    let scale = up as f32;
-    Some(lines.into_iter().map(|line| line.into_iter().map(|w| w.into_screen(left, top, scale)).collect()).collect())
-}
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
 
-/// The Chinese engine also reads Latin text, but splits English words ("yo u"):
-/// lines that are mostly Latin are taken from the English engine's reading of
-/// the same height instead.
-fn prefer_english_lines(zh: Vec<Vec<Word>>, en: &[Vec<Word>]) -> Vec<Vec<Word>> {
-    zh.into_iter()
-        .map(|line| {
-            let chars: Vec<char> = line.iter().flat_map(|w| w.text.chars()).collect();
-            let cjk = chars.iter().filter(|&&c| is_cjk(c)).count();
-            if cjk * 3 >= chars.len() {
-                return line;
-            }
-            let (top, bottom) = (line[0].top, line[0].bottom);
-            let overlap = |l: &Vec<Word>| l[0].bottom.min(bottom) - l[0].top.max(top);
-            en.iter()
-                .filter(|l| overlap(l) > 0.0)
-                .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
-                .cloned()
-                .unwrap_or(line)
-        })
-        .collect()
-}
+    use super::{upscale, Shot, Word};
+    use crate::translate::is_cjk;
+    use crate::window::{Area, WindowHandle};
 
-/// Runs the installed OCR engine whose language tag starts with `lang_prefix`
-/// ("zh", "en"); its lines come back top to bottom, in image coordinates.
-fn run_engine(lang_prefix: &str, bitmap: &SoftwareBitmap) -> Option<Vec<Vec<Word>>> {
-    let language: Language = OcrEngine::AvailableRecognizerLanguages()
-        .ok()?
-        .into_iter()
-        .find(|l| l.LanguageTag().is_ok_and(|t| t.to_string().to_lowercase().starts_with(lang_prefix)))?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
-    let result = engine.RecognizeAsync(bitmap).ok()?.join().ok()?;
-    let mut lines = Vec::new();
-    for line in result.Lines().ok()? {
-        let mut words = Vec::new();
-        for word in line.Words().ok()? {
-            let Rect { X, Y, Width, Height } = word.BoundingRect().ok()?;
-            words.push(Word {
-                text: word.Text().ok()?.to_string(),
-                left: X,
-                top: Y,
-                right: X + Width,
-                bottom: Y + Height,
-            });
+    pub fn window_id(window: WindowHandle) -> isize {
+        window.0 as isize
+    }
+
+    pub fn foreground_window() -> Option<WindowHandle> {
+        let w = unsafe { GetForegroundWindow() };
+        (!w.is_invalid()).then_some(w)
+    }
+
+    pub fn window_rect_and_scale(window: WindowHandle) -> Option<(Area, f32)> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window, &mut rect).ok()? };
+        let scale = unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0;
+        Some((rect.into(), scale))
+    }
+
+    pub fn virtual_screen() -> Area {
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        Area { left: vx, top: vy, right: vx + vw, bottom: vy + vh }
+    }
+
+    /// OCRs a captured area and returns its words line by line, in screen pixels.
+    pub fn recognize(shot: &Shot) -> Option<Vec<Vec<Word>>> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
-        if !words.is_empty() {
-            lines.push(words);
+        let (left, top, w, h) = (shot.left, shot.top, shot.width, shot.height);
+        // Windows OCR misses small text; doubling the image helps a lot.
+        let max = OcrEngine::MaxImageDimension().ok()? as i32;
+        let up = if w * 2 <= max && h * 2 <= max { 2 } else { 1 };
+        let (iw, ih) = (w * up, h * up);
+        let pixels =
+            if up == 1 { shot.pixels.clone() } else { upscale(&shot.pixels, w as usize, h as usize, up as usize) };
+
+        let buffer = CryptographicBuffer::CreateFromByteArray(&pixels).ok()?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            iw,
+            ih,
+            BitmapAlphaMode::Premultiplied,
+        )
+        .ok()?;
+
+        let lines = match (run_engine("zh", &bitmap), run_engine("en", &bitmap)) {
+            (Some(zh), Some(en)) => prefer_english_lines(zh, &en),
+            (zh, en) => zh.or(en)?,
+        };
+        let scale = up as f32;
+        Some(
+            lines.into_iter().map(|line| line.into_iter().map(|w| w.into_screen(left, top, scale)).collect()).collect(),
+        )
+    }
+
+    /// The Chinese engine also reads Latin text, but splits English words ("yo u"):
+    /// lines that are mostly Latin are taken from the English engine's reading of
+    /// the same height instead.
+    fn prefer_english_lines(zh: Vec<Vec<Word>>, en: &[Vec<Word>]) -> Vec<Vec<Word>> {
+        zh.into_iter()
+            .map(|line| {
+                let chars: Vec<char> = line.iter().flat_map(|w| w.text.chars()).collect();
+                let cjk = chars.iter().filter(|&&c| is_cjk(c)).count();
+                if cjk * 3 >= chars.len() {
+                    return line;
+                }
+                let (top, bottom) = (line[0].top, line[0].bottom);
+                let overlap = |l: &Vec<Word>| l[0].bottom.min(bottom) - l[0].top.max(top);
+                en.iter()
+                    .filter(|l| overlap(l) > 0.0)
+                    .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+                    .cloned()
+                    .unwrap_or(line)
+            })
+            .collect()
+    }
+
+    /// Runs the installed OCR engine whose language tag starts with `lang_prefix`
+    /// ("zh", "en"); its lines come back top to bottom, in image coordinates.
+    fn run_engine(lang_prefix: &str, bitmap: &SoftwareBitmap) -> Option<Vec<Vec<Word>>> {
+        let language: Language = OcrEngine::AvailableRecognizerLanguages()
+            .ok()?
+            .into_iter()
+            .find(|l| l.LanguageTag().is_ok_and(|t| t.to_string().to_lowercase().starts_with(lang_prefix)))?;
+        let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
+        let result = engine.RecognizeAsync(bitmap).ok()?.join().ok()?;
+        let mut lines = Vec::new();
+        for line in result.Lines().ok()? {
+            let mut words = Vec::new();
+            for word in line.Words().ok()? {
+                let Rect { X, Y, Width, Height } = word.BoundingRect().ok()?;
+                words.push(Word {
+                    text: word.Text().ok()?.to_string(),
+                    left: X,
+                    top: Y,
+                    right: X + Width,
+                    bottom: Y + Height,
+                });
+            }
+            if !words.is_empty() {
+                lines.push(words);
+            }
+        }
+        lines.sort_by(|a, b| a[0].top.total_cmp(&b[0].top));
+        Some(lines)
+    }
+
+    /// Copies a screen rectangle as top-down BGRA pixels.
+    pub fn grab_screen(left: i32, top: i32, w: i32, h: i32, layered: bool) -> Option<Vec<u8>> {
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let result = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|dib| {
+                let old = SelectObject(mem, dib.into());
+                let mode = if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+                let copied = BitBlt(mem, 0, 0, w, h, Some(screen), left, top, mode).is_ok();
+                let pixels = copied.then(|| {
+                    let mut data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                    // The screen has no alpha channel: make every pixel opaque.
+                    for px in data.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    data
+                });
+                SelectObject(mem, old);
+                let _ = DeleteObject(dib.into());
+                pixels
+            });
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            result
         }
     }
-    lines.sort_by(|a, b| a[0].top.total_cmp(&b[0].top));
-    Some(lines)
 }
 
-/// Copies a screen rectangle as top-down BGRA pixels.
-fn grab_screen(left: i32, top: i32, w: i32, h: i32, layered: bool) -> Option<Vec<u8>> {
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let result = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|dib| {
-            let old = SelectObject(mem, dib.into());
-            let mode = if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
-            let copied = BitBlt(mem, 0, 0, w, h, Some(screen), left, top, mode).is_ok();
-            let pixels = copied.then(|| {
-                let mut data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-                // The screen has no alpha channel: make every pixel opaque.
-                for px in data.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-                data
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat};
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{upscale, Shot, Word};
+    use crate::log;
+    use crate::window::{self, Area, WindowHandle};
+
+    pub fn window_id(window: WindowHandle) -> isize {
+        window as isize
+    }
+
+    pub fn foreground_window() -> Option<WindowHandle> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+        let w = conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next()?;
+        (w != 0).then_some(w)
+    }
+
+    pub fn window_rect_and_scale(window: WindowHandle) -> Option<(Area, f32)> {
+        let rect = window::window_rect(window);
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        Some((rect, 1.0))
+    }
+
+    pub fn virtual_screen() -> Area {
+        window::screen_bounds()
+    }
+
+    /// Captures a screen rectangle via X11 GetImage as top-down BGRA pixels.
+    pub fn grab_screen(left: i32, top: i32, w: i32, h: i32, _layered: bool) -> Option<Vec<u8>> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, left as i16, top as i16, w as u16, h as u16, !0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let expected = (w as usize) * (h as usize) * 4;
+        if reply.data.len() < expected {
+            return None;
+        }
+        let mut data = reply.data[..expected].to_vec();
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Some(data)
+    }
+
+    /// Runs Tesseract CLI (`tesseract stdin stdout -l chi_sim+eng --psm 6 tsv`)
+    /// if installed on the system.
+    pub fn recognize(shot: &Shot) -> Option<Vec<Vec<Word>>> {
+        let (left, top, w, h) = (shot.left, shot.top, shot.width, shot.height);
+        let up = 2usize;
+        let pixels = upscale(&shot.pixels, w as usize, h as usize, up);
+        let bmp = encode_bmp(&pixels, (w as usize) * up, (h as usize) * up);
+
+        let output = run_tesseract(&bmp, "chi_sim+eng").or_else(|| run_tesseract(&bmp, "eng"))?;
+        let mut grouped: BTreeMap<(i32, i32, i32), Vec<Word>> = BTreeMap::new();
+        for line in output.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 12 || cols[0] != "5" {
+                continue;
+            }
+            let text = cols[11].trim();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(block) = cols[2].parse::<i32>() else { continue };
+            let Ok(par) = cols[3].parse::<i32>() else { continue };
+            let Ok(ln) = cols[4].parse::<i32>() else { continue };
+            let Ok(x) = cols[6].parse::<f32>() else { continue };
+            let Ok(y) = cols[7].parse::<f32>() else { continue };
+            let Ok(bw) = cols[8].parse::<f32>() else { continue };
+            let Ok(bh) = cols[9].parse::<f32>() else { continue };
+            grouped.entry((block, par, ln)).or_default().push(Word {
+                text: text.to_string(),
+                left: x,
+                top: y,
+                right: x + bw,
+                bottom: y + bh,
             });
-            SelectObject(mem, old);
-            let _ = DeleteObject(dib.into());
-            pixels
-        });
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        result
+        }
+        let scale = up as f32;
+        let mut lines: Vec<Vec<Word>> = grouped
+            .into_values()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.into_iter().map(|w| w.into_screen(left, top, scale)).collect())
+            .collect();
+        lines.sort_by(|a, b| a[0].top.total_cmp(&b[0].top));
+        (!lines.is_empty()).then_some(lines)
+    }
+
+    fn run_tesseract(bmp: &[u8], lang: &str) -> Option<String> {
+        let mut child = match Command::new("tesseract")
+            .args(["stdin", "stdout", "-l", lang, "--psm", "6", "tsv"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                log!("OCR: tesseract is not installed");
+                return None;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bmp);
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Encodes top-down BGRA pixels as a 32-bit uncompressed BMP for Tesseract stdin.
+    fn encode_bmp(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let file_size = (54 + bgra.len()) as u32;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(-(height as i32)).to_le_bytes()); // negative height = top-down
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(bgra.len() as u32).to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(bgra);
+        out
     }
 }
 
@@ -794,7 +973,7 @@ fn upscale(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use crate::window::{Area as RECT, Point as POINT};
 
     fn pick_selection(shot: &Shot, lines: &[Vec<Word>], gesture: Gesture) -> Option<String> {
         super::pick_selection(shot, lines, gesture, 1.0, None)
@@ -1603,7 +1782,9 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_screen() {
+        #[cfg(target_os = "windows")]
         unsafe {
+            use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let spec = std::env::var("OCR_GESTURE").expect("set OCR_GESTURE");

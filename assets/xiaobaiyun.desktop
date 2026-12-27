@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=小白云
+Name[en]=XiaoBaiYun
+GenericName=Screen Translator
+GenericName[zh_CN]=屏幕划词翻译
+Comment=A little cloud that floats on your screen and translates whatever you select
+Comment[zh_CN]=漂浮在屏幕上的小白云，划词中英互译
+Exec=xiaobaiyun
+Icon=xiaobaiyun
+Terminal=false
+Type=Application
+Categories=Utility;Translation;
+Keywords=translate;translator;dictionary;cloud;翻译;划词;
+StartupNotify=false

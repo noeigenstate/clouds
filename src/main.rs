@@ -20,9 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Image, PhysicalPosition, Timer, TimerMode};
-use windows::Win32::Foundation::HWND;
 
 use settings::{Engine, Settings};
+use window::WindowHandle;
 
 slint::include_modules!();
 
@@ -107,6 +107,7 @@ fn run(options: Options, revealed: Rc<Cell<bool>>) -> Result<(), slint::Platform
     // Windows wakes timers every 15.6 ms by default, so frames meant for every
     // 16.7 ms came after 15.6 or 31.2 ms: about 47 a second, unevenly. With 1 ms
     // timers the cloud moves at a steady 60 frames a second.
+    #[cfg(target_os = "windows")]
     unsafe {
         windows::Win32::Media::timeBeginPeriod(1);
     }
@@ -190,7 +191,7 @@ fn show_when_ready(
     region: Option<Vec<[i32; 4]>>,
     self_test: bool,
     revealed: Rc<Cell<bool>>,
-) -> Result<HWND, slint::PlatformError> {
+) -> Result<WindowHandle, slint::PlatformError> {
     use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 
     let weak = hud.as_weak();
@@ -198,11 +199,11 @@ fn show_when_ready(
     let ready = result.clone();
     slint::spawn_local(async move {
         let Some(hud) = weak.upgrade() else { return };
-        let shown: Result<HWND, slint::PlatformError> = async {
+        let shown: Result<WindowHandle, slint::PlatformError> = async {
             // Hud::new registers the native window for creation even while hidden.
             // Waiting here also lets surface errors reach the main event loop.
             let _native = hud.window().winit_window().await?;
-            let hwnd = window::hwnd(hud.window()).ok_or("cloud has no Win32 window")?;
+            let hwnd = window::handle(hud.window()).ok_or("cloud has no native window")?;
             window::cloak(hwnd, true);
             if self_test {
                 return Ok(hwnd);
@@ -258,7 +259,7 @@ fn wire_hud(hud: &Hud, paused: Arc<AtomicBool>) {
     hud.on_drag_started({
         let (weak, drag) = (hud.as_weak(), drag.clone());
         move || {
-            if let Some(hwnd) = window::hwnd(weak.unwrap().window()) {
+            if let Some(hwnd) = window::handle(weak.unwrap().window()) {
                 drag.start(hwnd);
             }
         }
@@ -266,7 +267,7 @@ fn wire_hud(hud: &Hud, paused: Arc<AtomicBool>) {
     hud.on_dragging({
         let weak = hud.as_weak();
         move || {
-            if let Some(hwnd) = window::hwnd(weak.unwrap().window()) {
+            if let Some(hwnd) = window::handle(weak.unwrap().window()) {
                 drag.follow(hwnd);
             }
         }
@@ -388,7 +389,7 @@ const IDLE_MINIMIZE: Duration = Duration::from_secs(30);
 /// minimizes it when idle, installs a downloaded update, and repaints it (off
 /// the UI thread) whenever its text area changes size. `selections` counts the
 /// selections translated.
-fn tick(hud: &Hud, hwnd: HWND, first_key: (i32, i32), selections: Arc<AtomicU64>) -> impl FnMut() {
+fn tick(hud: &Hud, hwnd: WindowHandle, first_key: (i32, i32), selections: Arc<AtomicU64>) -> impl FnMut() {
     let weak = hud.as_weak();
     let mut last_used = Instant::now();
     let mut seen_selections = 0;
@@ -443,7 +444,7 @@ fn tick(hud: &Hud, hwnd: HWND, first_key: (i32, i32), selections: Arc<AtomicU64>
             }
             let _ = weak.upgrade_in_event_loop(move |hud| {
                 show_cloud(&hud, &layers);
-                if let Some(hwnd) = window::hwnd(hud.window()) {
+                if let Some(hwnd) = window::handle(hud.window()) {
                     window::set_region(hwnd, &layers.region, hud.window().scale_factor());
                 }
             });
@@ -479,7 +480,7 @@ fn show_cloud(hud: &Hud, layers: &cloud::Layers) {
 }
 
 /// Moves the window so the cloud stays inside the screen's work area.
-fn keep_on_screen(hud: &Hud, hwnd: HWND) {
+fn keep_on_screen(hud: &Hud, hwnd: WindowHandle) {
     let scale = hud.window().scale_factor();
     let px = |v: f32| (v * scale) as i32;
     let rect = window::window_rect(hwnd);
@@ -509,7 +510,7 @@ fn fit_to_content(hud: &Hud, text: &str) {
         w if w < 380.0 * 10.0 => 580.0,
         _ => 700.0,
     };
-    if let Some(hwnd) = window::hwnd(hud.window()) {
+    if let Some(hwnd) = window::handle(hud.window()) {
         let scale = hud.window().scale_factor();
         let work = window::work_area(hwnd);
         width = width.min((work.right - work.left) as f32 / scale - 2.0 * hud.get_side() - 20.0);
@@ -524,11 +525,24 @@ fn fit_to_content(hud: &Hud, text: &str) {
 /// fallbacks, so list Windows' own Segoe UI and Segoe UI Symbol. Must run
 /// before Slint loads any font.
 fn add_symbol_fonts() {
-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    let fonts = std::path::Path::new(&windir).join("Fonts");
     let mut paths: Vec<_> =
         std::env::var_os("SLINT_FONT_PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    paths.extend(["segoeui.ttf", "seguisym.ttf"].map(|f| fonts.join(f)).into_iter().filter(|p| p.exists()));
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        let fonts = std::path::Path::new(&windir).join("Fonts");
+        paths.extend(["segoeui.ttf", "seguisym.ttf"].map(|f| fonts.join(f)).into_iter().filter(|p| p.exists()));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = [
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ];
+        paths.extend(candidates.into_iter().map(std::path::PathBuf::from).filter(|p| p.exists()));
+    }
     if let Ok(list) = std::env::join_paths(paths) {
         std::env::set_var("SLINT_FONT_PATH", list);
     }

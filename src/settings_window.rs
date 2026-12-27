@@ -145,7 +145,7 @@ pub fn wire(hud: &Hud, win: &SettingsWindow, settings: Arc<RwLock<Settings>>) {
     win.on_drag_started({
         let (win, drag) = (win.as_weak(), drag.clone());
         move || {
-            if let Some(hwnd) = window::hwnd(win.unwrap().window()) {
+            if let Some(hwnd) = window::handle(win.unwrap().window()) {
                 drag.start(hwnd);
             }
         }
@@ -153,7 +153,7 @@ pub fn wire(hud: &Hud, win: &SettingsWindow, settings: Arc<RwLock<Settings>>) {
     win.on_dragging({
         let win = win.as_weak();
         move || {
-            if let Some(hwnd) = window::hwnd(win.unwrap().window()) {
+            if let Some(hwnd) = window::handle(win.unwrap().window()) {
                 drag.follow(hwnd);
             }
         }
@@ -163,10 +163,17 @@ pub fn wire(hud: &Hud, win: &SettingsWindow, settings: Arc<RwLock<Settings>>) {
 /// Shows the window just below the cloud, kept on screen, with keyboard focus.
 fn open_next_to(win: &SettingsWindow, hud: &Hud) {
     let scale = hud.window().scale_factor();
-    let pos = hud.window().position();
-    let mut x = pos.x + ((hud.get_side() + 10.0) * scale) as i32;
-    let mut y = pos.y + ((hud.get_top_margin() + hud.get_body_height() + 10.0) * scale) as i32;
-    if let Some(hwnd) = window::hwnd(hud.window()) {
+    let (hud_x, hud_y) = window::handle(hud.window())
+        .map(window::window_rect)
+        .filter(|r| r.right > r.left)
+        .map(|r| (r.left, r.top))
+        .unwrap_or_else(|| {
+            let pos = hud.window().position();
+            (pos.x, pos.y)
+        });
+    let mut x = hud_x + ((hud.get_side() + 10.0) * scale) as i32;
+    let mut y = hud_y + ((hud.get_top_margin() + hud.get_body_height() + 10.0) * scale) as i32;
+    if let Some(hwnd) = window::handle(hud.window()) {
         let work = window::work_area(hwnd);
         // Roughly the window's largest size.
         let (w, h) = ((420.0 * scale) as i32, (520.0 * scale) as i32);
@@ -175,7 +182,8 @@ fn open_next_to(win: &SettingsWindow, hud: &Hud) {
     }
     win.window().set_position(PhysicalPosition::new(x, y));
     let _ = win.show();
-    if let Some(hwnd) = window::hwnd(win.window()) {
+    if let Some(hwnd) = window::handle(win.window()) {
+        window::move_to(hwnd, x, y);
         window::bring_to_front(hwnd);
     }
 }
